@@ -374,6 +374,12 @@ public sealed class MainForm : Form
         });
 
         Log($"還原 {id} 完成：還原至 {result.RestoreDirectory}，共 {result.FilesRestored} 個檔案，完整性={(result.IntegrityPassed ? "通過" : "未通過")}");
+
+        var summary = $"還原完成！\n\n還原目的地：{result.RestoreDirectory}\n還原檔案數：{result.FilesRestored}\n完整性：{(result.IntegrityPassed ? "通過" : "未通過（已強制還原）")}";
+        if (MessageBox.Show(summary + "\n\n是否要開啟還原目的地資料夾？", "還原完成", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+        {
+            System.Diagnostics.Process.Start("explorer.exe", result.RestoreDirectory);
+        }
     }
 
     private async Task DeleteSelectedBackupAsync()

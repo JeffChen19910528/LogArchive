@@ -32,6 +32,7 @@
 - **多語系介面**：CLI 的說明文字與輸出訊息可即時切換英文／繁體中文，支援 `--lang`、環境變數、設定檔三種切換方式（見下方「切換介面語言」）
 - **互動選單**：雙擊執行檔（或在終端機不帶任何參數執行）就會進入方向鍵反白選擇的選單，不用記指令語法（見下方「互動選單」）
 - **獨立執行檔**：可直接在 Windows 上跨編譯出 Windows／Linux 各自的單一自帶執行檔，不需要目標作業系統的建置環境或 Docker（見下方「建置獨立執行檔」）
+- **Windows 圖形化介面**（`logbackup-gui.exe`）：WinForms 視窗介面，含備份、還原、保留原則、稽核紀錄、設定等分頁，不用記指令語法（見下方「Windows 圖形化介面」）
 
 ## 系統需求
 
@@ -64,18 +65,28 @@ dotnet run --project src/LogBackup.CLI -- <指令> [選項]
 
 ### 建置獨立執行檔（Windows 與 Linux）
 
-可以直接在 Windows 機器上跨編譯出 Windows 與 Linux 各自的獨立單一執行檔 — .NET SDK 內建的跨平台發佈能力，不需要 Linux 機器、容器或 WSL：
+#### 在 Windows 上建置（PowerShell）
 
 ```powershell
 ./scripts/publish.ps1
 ```
 
-執行後會產生：
+#### 在 macOS 或 Linux 上建置（bash）
+
+```bash
+chmod +x ./scripts/publish.sh
+./scripts/publish.sh
+```
+
+兩個腳本產生相同的輸出結構：
 
 ```
 publish/
-├── win-x64/logbackup.exe   # 直接在 Windows 上執行
-└── linux-x64/logbackup     # 複製到 Linux 機器、賦予執行權限後即可執行
+├── win-x64/
+│   ├── logbackup.exe       # CLI（Windows）
+│   └── logbackup-gui.exe   # 圖形化介面（僅 Windows）
+└── linux-x64/
+    └── logbackup           # CLI（Linux）
 ```
 
 每個執行檔都已內含 .NET runtime，目標機器不需要另外安裝 .NET SDK 或 runtime。在 Linux 上複製過去後，第一次執行前記得加上執行權限：
@@ -85,13 +96,45 @@ chmod +x ./logbackup
 ./logbackup config init
 ```
 
-若要建置其他執行環境（例如 `linux-arm64`、`osx-x64`）：
+若要建置其他執行環境（例如 `linux-arm64`、`osx-arm64`）：
 
 ```powershell
-./scripts/publish.ps1 -RuntimeIdentifiers linux-arm64,osx-x64
+# PowerShell
+./scripts/publish.ps1 -RuntimeIdentifiers linux-arm64,osx-arm64
+# bash
+./scripts/publish.sh linux-arm64,osx-arm64
 ```
 
 背後實際執行的是 `dotnet publish -r <rid> --self-contained true -p:PublishSingleFile=true`；完整發佈設定可參考 `LogBackup.CLI.csproj`。發佈出來的執行檔不會被提交進版本控制（`/publish/` 已在 `.gitignore` 中排除），需要時請由原始碼重新建置。
+
+### Windows 圖形化介面
+
+雙擊 `logbackup-gui.exe`（或在終端機執行它）會開啟完整的 WinForms 視窗。CLI 能做的事這裡都能用按鈕和勾選框操作，不需要記指令語法。
+
+視窗共有六個分頁：
+
+| 分頁 | 功能 |
+| --- | --- |
+| **備份** | 選擇來源（設定檔中的全部來源或指定單一資料夾）、勾選增量備份、點「開始備份」 |
+| **備份管理** | 以表格瀏覽所有備份紀錄；選取一列後可點「詳細資訊」、「驗證完整性」、「還原...」或「刪除...」 |
+| **保留原則** | 套用或預覽（模擬執行）保留原則 |
+| **稽核紀錄** | 篩選並瀏覽稽核紀錄 |
+| **修復** | 掃描並選擇性刪除未完成的 `*.tmp` 備份檔 |
+| **設定** | 編輯備份來源清單、目的地資料夾、還原資料夾、保留限制；點「儲存設定」套用 |
+
+#### 如何在 GUI 中還原備份
+
+1. 切換到「**備份管理**」分頁。
+2. 點選要還原的備份那一列。
+3. 點「**還原...**」— 彈出還原選項對話框。
+4. 「還原目的地」留空則使用設定中的預設還原資料夾（設定分頁 → 還原預設目錄），或點「瀏覽資料夾...」選擇其他位置。
+5. 若目的地已有同名檔案且要覆蓋，勾選「**覆蓋目的地已存在的檔案**」。
+6. 「即使雜湊驗證失敗仍要還原」保持不勾（除非確有必要）。
+7. 點「**開始還原**」。
+
+還原成功後會跳出提示視窗告知還原到哪個資料夾；視窗底部的狀態列也會顯示路徑、還原檔案數與完整性結果。
+
+> **提示**：還原後的明文 log 會放在還原資料夾下，以備份 ID 命名的子目錄中（例如 `restore/20260903-153917-277/`）。
 
 ### 互動選單
 

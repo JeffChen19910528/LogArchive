@@ -32,6 +32,7 @@ Original log ──┬──► SHA-256    ──► Integrity check
 - **Multi-language UI**: CLI help text and command output can switch between English and Traditional Chinese at runtime via `--lang`, an environment variable, or the config file (see "Switching the UI language" below)
 - **Interactive menu**: double-click the executable (or run it with no arguments from a terminal) to get an arrow-key, highlighted-selection menu instead of the raw `--help` text — no command syntax required (see "Interactive menu" below)
 - **Standalone executables**: publish a single self-contained file for Windows or Linux directly from a Windows machine — no target-OS build machine or Docker needed (see "Building standalone executables" below)
+- **Windows GUI** (`logbackup-gui.exe`): a WinForms click-and-go front end with tabs for backup, restore, retention, audit, and config — no command syntax needed (see "Windows GUI" below)
 
 ## Requirements
 
@@ -64,18 +65,28 @@ Once built as a release binary, run `logbackup <command> [options]` directly.
 
 ### Building standalone executables (Windows & Linux)
 
-You can cross-compile a self-contained, single-file executable for both Windows and Linux directly from a Windows machine — the .NET SDK's cross-publish support handles this without needing a Linux machine, a container, or WSL:
+#### From Windows (PowerShell)
 
 ```powershell
 ./scripts/publish.ps1
 ```
 
-This publishes:
+#### From macOS or Linux (bash)
+
+```bash
+chmod +x ./scripts/publish.sh
+./scripts/publish.sh
+```
+
+Both scripts produce the same output:
 
 ```
 publish/
-├── win-x64/logbackup.exe   # run directly on Windows
-└── linux-x64/logbackup     # copy to a Linux machine, chmod +x, then run
+├── win-x64/
+│   ├── logbackup.exe       # CLI (Windows)
+│   └── logbackup-gui.exe   # WinForms GUI (Windows only)
+└── linux-x64/
+    └── logbackup           # CLI (Linux)
 ```
 
 Each executable bundles the .NET runtime — the target machine does not need the .NET SDK or runtime installed. On Linux, mark it executable once after copying it over:
@@ -85,13 +96,45 @@ chmod +x ./logbackup
 ./logbackup config init
 ```
 
-To publish other runtime identifiers (e.g. `linux-arm64`, `osx-x64`):
+To publish additional runtime identifiers (e.g. `linux-arm64`, `osx-arm64`):
 
 ```powershell
-./scripts/publish.ps1 -RuntimeIdentifiers linux-arm64,osx-x64
+# PowerShell
+./scripts/publish.ps1 -RuntimeIdentifiers linux-arm64,osx-arm64
+# bash
+./scripts/publish.sh linux-arm64,osx-arm64
 ```
 
 Under the hood this runs `dotnet publish -r <rid> --self-contained true -p:PublishSingleFile=true`; see `LogBackup.CLI.csproj` for the full set of publish properties. Published binaries are not committed to source control (`/publish/` is gitignored) — rebuild them from source as needed.
+
+### Windows GUI
+
+Double-click `logbackup-gui.exe` (or run it from a terminal) to open a full WinForms window. Everything you can do from the CLI is available here as buttons and checkboxes — no command syntax required.
+
+The window has six tabs:
+
+| Tab | What it does |
+| --- | --- |
+| **Backup** | Choose a source (all configured sources or a custom folder), check "Incremental", click **Start backup** |
+| **Manage backups** | Browse all backups in a grid; select a row and click **Details**, **Verify integrity**, **Restore…**, or **Delete…** |
+| **Retention** | Apply or preview (dry-run) the retention policy |
+| **Audit log** | Filter and browse audit records |
+| **Repair** | Scan for and optionally delete incomplete `*.tmp` artifacts |
+| **Settings** | Edit backup source list, destination folder, restore folder, and retention limits; click **Save settings** |
+
+#### How to restore in the GUI
+
+1. Go to the **Manage backups** tab.
+2. Click the row of the backup you want to restore.
+3. Click **Restore…** — a dialog appears.
+4. Leave **Restore destination** empty to use the default restore folder (from Settings → Restore folder), or click **Browse folder…** to pick a custom path.
+5. Tick **Overwrite existing files** only if you want to replace files already in the destination.
+6. Leave **Force restore even if hash verification fails** unchecked unless you have a specific reason.
+7. Click **Start restore**.
+
+After a successful restore, a dialog shows you exactly which folder the files were written to. The status bar at the bottom also records the path, file count, and integrity result.
+
+> **Note:** Restored files appear inside a subfolder named after the backup ID (e.g. `restore/20260903-153917-277/`). Open that folder to find your plaintext log files.
 
 ### Interactive menu
 
