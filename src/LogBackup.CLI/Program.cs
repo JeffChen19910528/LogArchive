@@ -101,6 +101,8 @@ public static class Program
         }
     }
 
+    // Resolve kernel32 from System32 only, never from the application/current directory (DLL planting).
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
 

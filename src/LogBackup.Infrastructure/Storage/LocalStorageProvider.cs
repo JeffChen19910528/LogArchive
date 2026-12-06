@@ -1,4 +1,5 @@
 using LogBackup.Core.Abstractions;
+using LogBackup.Core.Exceptions;
 
 namespace LogBackup.Infrastructure.Storage;
 
@@ -6,27 +7,48 @@ namespace LogBackup.Infrastructure.Storage;
 public sealed class LocalStorageProvider : IStorageProvider
 {
     private readonly string _rootDirectory;
+    private readonly string _rootWithSeparator;
 
     public LocalStorageProvider(string rootDirectory)
     {
-        _rootDirectory = Path.GetFullPath(rootDirectory);
+        _rootDirectory = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        _rootWithSeparator = _rootDirectory + Path.DirectorySeparatorChar;
         Directory.CreateDirectory(_rootDirectory);
     }
 
-    public string GetAbsolutePath(string relativePath) => Path.Combine(_rootDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar));
+    /// <summary>
+    /// Resolves a store-relative path to an absolute one and refuses anything that leaves the root.
+    /// Paths come from the metadata index, which is just a file on disk: a tampered row must not be
+    /// able to make retention/delete/restore touch arbitrary files.
+    /// </summary>
+    public string GetAbsolutePath(string relativePath)
+    {
+        var full = Path.GetFullPath(Path.Combine(_rootDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+        if (full != _rootDirectory && !full.StartsWith(_rootWithSeparator, StringComparison.Ordinal))
+        {
+            throw new LogBackupException($"Path escapes the backup storage root: {relativePath}");
+        }
+        return full;
+    }
 
     public async Task WriteFileAsync(string relativePath, Stream content, CancellationToken ct = default)
     {
+        await using var fs = await OpenWriteAsync(relativePath, ct);
+        await content.CopyToAsync(fs, 81920, ct);
+    }
+
+    public Task<Stream> OpenWriteAsync(string relativePath, CancellationToken ct = default)
+    {
         var fullPath = GetAbsolutePath(relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-        await using var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
-        await content.CopyToAsync(fs, ct);
+        Stream stream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        return Task.FromResult(stream);
     }
 
     public Task<Stream> OpenReadAsync(string relativePath, CancellationToken ct = default)
     {
         var fullPath = GetAbsolutePath(relativePath);
-        Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         return Task.FromResult(stream);
     }
 
@@ -48,7 +70,7 @@ public sealed class LocalStorageProvider : IStorageProvider
         var src = GetAbsolutePath(sourceRelativePath);
         var dst = GetAbsolutePath(destinationRelativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-        File.Move(src, dst, overwrite: true);
+        File.Move(src, dst, overwrite: false); // never silently replace an existing backup
         return Task.CompletedTask;
     }
 

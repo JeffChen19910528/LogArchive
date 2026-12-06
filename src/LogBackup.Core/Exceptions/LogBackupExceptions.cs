@@ -26,8 +26,14 @@ public sealed class BackupLockedException : LogBackupException
     public BackupLockedException(string backupId) : base($"Backup is locked and cannot be modified: {backupId}") { }
 }
 
-public sealed class KeyAccessException : LogBackupException
+public class KeyAccessException : LogBackupException
 {
     public KeyAccessException(string message) : base(message) { }
     public KeyAccessException(string message, Exception inner) : base(message, inner) { }
+}
+
+/// <summary>The key simply is not configured/stored (as opposed to being present but invalid).</summary>
+public sealed class KeyNotConfiguredException : KeyAccessException
+{
+    public KeyNotConfiguredException(string message) : base(message) { }
 }

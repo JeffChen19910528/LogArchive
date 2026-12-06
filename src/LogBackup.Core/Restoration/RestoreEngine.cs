@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using LogBackup.Core.Abstractions;
 using LogBackup.Core.Exceptions;
 using LogBackup.Core.IO;
@@ -76,8 +77,7 @@ public sealed class RestoreEngine
             var restoreRoot = options.OutputDirectory ?? Path.Combine(_defaultRestoreDirectory, options.BackupId);
             Directory.CreateDirectory(restoreRoot);
 
-            using var plaintextGzip = await DecryptArtifactAsync(metadata, options.BackupId, ct);
-            var filesRestored = await TarGzExtractor.ExtractAsync(plaintextGzip, restoreRoot, options.Overwrite, ct);
+            var filesRestored = await DecryptAndExtractAsync(metadata, restoreRoot, options.Overwrite, ct);
 
             await _audit.RecordAsync(new AuditRecord
             {
@@ -95,15 +95,21 @@ public sealed class RestoreEngine
                 IntegrityPassed = integrityPassed,
             };
         }
-        catch (Exception ex) when (ex is not LogBackupException)
+        catch (Exception ex)
         {
-            await _audit.RecordAsync(new AuditRecord
+            try
             {
-                Event = AuditEventType.RestoreFailed,
-                BackupId = options.BackupId,
-                Result = "failure",
-                Detail = ex.Message,
-            }, ct);
+                await _audit.RecordAsync(new AuditRecord
+                {
+                    Event = AuditEventType.RestoreFailed,
+                    BackupId = options.BackupId,
+                    Result = "failure",
+                    Detail = ex.Message,
+                });
+            }
+            catch { /* never mask the original failure */ }
+
+            if (ex is LogBackupException or OperationCanceledException) throw;
             throw new LogBackupException($"Restore failed: {ex.Message}", ex);
         }
     }
@@ -146,26 +152,26 @@ public sealed class RestoreEngine
         return integrityPassed;
     }
 
-    private async Task<MemoryStream> DecryptArtifactAsync(BackupMetadata metadata, string backupId, CancellationToken ct)
+    /// <summary>
+    /// Streams artifact -> decrypt -> gunzip -> untar with constant memory. Each encrypted chunk is
+    /// authenticated before its plaintext is released; the extractor additionally caps the output
+    /// at the size recorded in the metadata (plus slack) and removes partial output on failure.
+    /// </summary>
+    private async Task<int> DecryptAndExtractAsync(BackupMetadata metadata, string restoreRoot, bool overwrite, CancellationToken ct)
     {
+        const long slack = 64L * 1024 * 1024;
+        var cap = metadata.OriginalSize > 0 ? metadata.OriginalSize + metadata.OriginalSize / 10 + slack : TarGzExtractor.DefaultMaxTotalBytes;
+
         try
         {
             await using var artifactStream = await _storage.OpenReadAsync(metadata.ArtifactFileName, ct);
-            var plaintextMs = new MemoryStream();
-            await _encryptionEngine.DecryptAsync(artifactStream, plaintextMs, metadata.KeyId, metadata.Nonce, ct);
-            plaintextMs.Position = 0;
-            return plaintextMs;
+            await using var plaintext = await _encryptionEngine.OpenDecryptingStreamAsync(
+                artifactStream, metadata.KeyId, metadata.Nonce, metadata.EncryptionAlgorithm, ct);
+            return await TarGzExtractor.ExtractAsync(plaintext, restoreRoot, overwrite, ct, maxTotalBytes: cap);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is CryptographicException or InvalidDataException or FormatException or ArgumentException)
         {
-            await _audit.RecordAsync(new AuditRecord
-            {
-                Event = AuditEventType.RestoreFailed,
-                BackupId = backupId,
-                Result = "failure",
-                Detail = $"Decryption failed: {ex.Message}",
-            }, ct);
-            throw new DecryptionFailedException($"Failed to decrypt backup {backupId}. Wrong key or corrupted ciphertext.", ex);
+            throw new DecryptionFailedException($"Failed to decrypt backup {metadata.BackupId}. Wrong key or corrupted ciphertext.", ex);
         }
     }
 }

@@ -7,7 +7,22 @@ public sealed record EncryptionResult(string Algorithm, string KeyId, string Non
 /// </summary>
 public interface IEncryptionEngine
 {
+    /// <summary>Algorithm identifier written into new backups' metadata.</summary>
     string Algorithm { get; }
+
+    /// <summary>
+    /// Returns a write-only stream that encrypts everything written to it into <paramref name="ciphertextOutput"/>
+    /// in constant memory. Disposing it writes the final authenticated chunk, so it MUST be disposed
+    /// (before the output) for the artifact to be decryptable.
+    /// </summary>
+    Task<(Stream Sink, EncryptionResult Result)> CreateEncryptingStreamAsync(Stream ciphertextOutput, string keyId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns a read-only stream of plaintext. <paramref name="algorithm"/> is the value recorded in
+    /// the backup metadata (null = current format). Chunks are authenticated before they are released;
+    /// truncation or tampering surfaces as <see cref="System.Security.Cryptography.AuthenticationTagMismatchException"/>.
+    /// </summary>
+    Task<Stream> OpenDecryptingStreamAsync(Stream ciphertext, string keyId, string nonceBase64, string? algorithm = null, CancellationToken ct = default);
 
     Task<EncryptionResult> EncryptAsync(Stream plaintext, Stream ciphertextOutput, string keyId, CancellationToken ct = default);
 

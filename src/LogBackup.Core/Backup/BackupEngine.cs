@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using LogBackup.Core.Abstractions;
 using LogBackup.Core.Exceptions;
 using LogBackup.Core.IO;
@@ -19,14 +20,17 @@ public sealed class BackupResult
 }
 
 /// <summary>
-/// Orchestrates one backup run: discover -> read -> pack (tar+gzip) -> encrypt -> hash ->
-/// verify -> atomic rename -> persist metadata. The individual steps live in their own
-/// collaborators (<see cref="LogFileDiscovery"/>, <see cref="SafeFileReader"/>,
-/// <see cref="TarGzPacker"/>, <see cref="MetadataArtifactWriter"/>) so this class only owns
-/// sequencing and the atomic-write/verify contract described in Skill.md §28.
+/// Orchestrates one backup run as a single streaming pass:
+/// <c>file -> tar -> gzip -> AEAD encrypt -> (hash + size meter) -> temp artifact</c>,
+/// followed by an independent re-read/re-hash of the temp artifact and an atomic rename.
+/// Memory use is bounded by the largest "small" file (<see cref="InMemoryFileLimit"/>) plus fixed buffers,
+/// not by the size of the backup. Atomic-write/verify contract: Skill.md §28.
 /// </summary>
 public sealed class BackupEngine
 {
+    /// <summary>Files up to this size are read whole (robust retry/skip semantics); larger ones are streamed.</summary>
+    public const long InMemoryFileLimit = 8 * 1024 * 1024;
+
     private readonly IEncryptionEngine _encryptionEngine;
     private readonly IHashEngine _hashEngine;
     private readonly IStorageProvider _storage;
@@ -64,6 +68,12 @@ public sealed class BackupEngine
             Result = "in_progress",
         }, ct);
 
+        var artifactName = $"backup_{backupId}.tar.gz.enc";
+        var datedDir = $"{now:yyyy}/{now:MM}/{now:dd}";
+        var tmpRelativePath = $"{datedDir}/{artifactName}.tmp";
+        var finalRelativePath = $"{datedDir}/{artifactName}";
+        var tmpCreated = false;
+
         try
         {
             var sourceRoot = Path.GetFullPath(source.Path);
@@ -72,33 +82,105 @@ public sealed class BackupEngine
                 throw new LogBackupException($"Source directory does not exist: {sourceRoot}");
             }
 
-            var previous = mode == BackupMode.Incremental
-                ? await FindPreviousVerifiedBackupAsync(sourceRoot, ct)
+            var baseline = mode == BackupMode.Incremental
+                ? await _metadataStore.GetIncrementalBaselineAsync(sourceRoot, ct)
                 : null;
 
-            var (packEntries, fileEntries, skipped, originalSize) =
-                await ReadChangedFilesAsync(sourceRoot, source, previous, backupId, ct);
+            var discovered = LogFileDiscovery.DiscoverFiles(sourceRoot, source);
 
-            var pack = await TarGzPacker.PackAsync(packEntries, ct);
-            await using var _packStream = pack.GzipStream;
+            var fileEntries = new List<BackupFileEntry>();
+            var skipped = new List<string>();
+            long originalSize = 0;
 
-            var artifactName = $"backup_{backupId}.tar.gz.enc";
-            var datedDir = $"{now:yyyy}/{now:MM}/{now:dd}";
-            var tmpRelativePath = $"{datedDir}/{artifactName}.tmp";
-            var finalRelativePath = $"{datedDir}/{artifactName}";
+            // ---- single streaming pass: files -> tar -> gzip -> encrypt -> hash/meter -> tmp artifact ----
+            using var artifactHash = _hashEngine.CreateAccumulator();
+            var rawOut = await _storage.OpenWriteAsync(tmpRelativePath, ct);
+            tmpCreated = true;
+            var artifactMeter = new MeteredStream(rawOut, artifactHash);
+            Stream sink;
+            EncryptionResult encResult;
+            try
+            {
+                (sink, encResult) = await _encryptionEngine.CreateEncryptingStreamAsync(artifactMeter, keyId, ct);
+            }
+            catch
+            {
+                await SwallowAsync(artifactMeter.DisposeAsync().AsTask()); // release the temp file so cleanup can delete it
+                throw;
+            }
+            var compressedMeter = new MeteredStream(sink, leaveOpen: true);
+            var tar = new TarGzWriter(compressedMeter);
 
-            var encResult = await WriteEncryptedArtifactAsync(pack.GzipStream, tmpRelativePath, keyId, ct);
+            try
+            {
+                foreach (var file in discovered)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var relative = Path.GetRelativePath(sourceRoot, file);
 
-            var (status, hash, encryptedSize) = await VerifyTempArtifactAsync(tmpRelativePath, backupId, ct);
+                    var (entry, outcome) = await AddFileAsync(tar, file, relative, baseline, ct);
+                    if (entry is null)
+                    {
+                        if (outcome == FileOutcome.Unreadable)
+                        {
+                            skipped.Add(relative);
+                            await _audit.RecordAsync(new AuditRecord
+                            {
+                                Event = AuditEventType.BackupFailed,
+                                BackupId = backupId,
+                                Source = file,
+                                Result = "failure",
+                                Detail = "File locked, unreadable, or permission denied after retries.",
+                            }, ct);
+                        }
+                        continue;
+                    }
+
+                    fileEntries.Add(entry);
+                    originalSize += entry.OriginalSize;
+                }
+
+                await tar.DisposeAsync();        // tar trailer + gzip footer -> sink
+                await sink.DisposeAsync();       // final authenticated chunk
+                await artifactMeter.DisposeAsync(); // flush + close temp file
+            }
+            catch
+            {
+                await SwallowAsync(tar.DisposeAsync().AsTask());
+                await SwallowAsync(sink.DisposeAsync().AsTask());
+                await SwallowAsync(artifactMeter.DisposeAsync().AsTask());
+                throw;
+            }
+
+            var writtenHash = artifactHash.Finish();
+            var encryptedSize = artifactMeter.BytesProcessed;
+            await _audit.RecordAsync(new AuditRecord { Event = AuditEventType.HashGenerated, BackupId = backupId, Result = "success" }, ct);
+
+            // ---- independent verification: re-read what actually landed on storage ----
+            string verifyHash;
+            await using (var verifyStream = await _storage.OpenReadAsync(tmpRelativePath, ct))
+            {
+                verifyHash = await _hashEngine.ComputeHashAsync(verifyStream, ct);
+            }
+            var status = writtenHash == verifyHash ? BackupStatus.Verified : BackupStatus.IntegrityFailed;
+
+            await _audit.RecordAsync(new AuditRecord
+            {
+                Event = status == BackupStatus.Verified ? AuditEventType.HashVerificationSuccess : AuditEventType.HashVerificationFailed,
+                BackupId = backupId,
+                Result = status == BackupStatus.Verified ? "success" : "failure",
+            }, ct);
 
             // Only rename .tmp -> final artifact name once verification has actually succeeded.
             if (status == BackupStatus.Verified)
             {
                 await _storage.MoveAsync(tmpRelativePath, finalRelativePath, ct);
+                tmpCreated = false;
             }
             else
             {
                 finalRelativePath = tmpRelativePath; // leave as .tmp so it is never treated as a valid backup
+                tmpCreated = false;
             }
 
             var metadata = new BackupMetadata
@@ -111,17 +193,17 @@ public sealed class BackupEngine
                 BackupMode = mode.ToString().ToLowerInvariant(),
                 FileCount = fileEntries.Count,
                 OriginalSize = originalSize,
-                CompressedSize = pack.CompressedSize,
+                CompressedSize = compressedMeter.BytesProcessed,
                 EncryptedSize = encryptedSize,
                 EncryptionAlgorithm = encResult.Algorithm,
                 HashAlgorithm = _hashEngine.Algorithm,
-                Hash = hash,
+                Hash = verifyHash,
                 KeyId = encResult.KeyId,
                 Nonce = encResult.NonceBase64,
                 Status = status,
                 ArtifactFileName = finalRelativePath,
                 Files = fileEntries,
-                PreviousBackupId = previous?.BackupId,
+                PreviousBackupId = baseline?.LatestBackupId,
             };
 
             await MetadataArtifactWriter.WriteAsync(_storage, metadata, datedDir, artifactName.Replace(".tar.gz.enc", ""), ct);
@@ -138,134 +220,87 @@ public sealed class BackupEngine
 
             return new BackupResult { Metadata = metadata, SkippedFiles = skipped };
         }
-        catch (Exception ex) when (ex is not LogBackupException)
+        catch (Exception ex)
         {
-            await _audit.RecordAsync(new AuditRecord
+            // A half-written temp artifact is garbage: remove it rather than leave it for `repair`.
+            if (tmpCreated)
+            {
+                try { await _storage.DeleteAsync(tmpRelativePath); } catch { /* cleanup must not mask the original failure */ }
+            }
+
+            await SwallowAsync(_audit.RecordAsync(new AuditRecord
             {
                 Event = AuditEventType.BackupFailed,
                 BackupId = backupId,
                 Source = source.Path,
                 Result = "failure",
                 Detail = ex.Message,
-            }, ct);
+            }));
+
+            if (ex is LogBackupException or OperationCanceledException) throw;
             throw new LogBackupException($"Backup failed: {ex.Message}", ex);
         }
     }
 
-    private async Task<BackupMetadata?> FindPreviousVerifiedBackupAsync(string sourceRoot, CancellationToken ct)
+    private enum FileOutcome { Added, Unchanged, Unreadable }
+
+    /// <summary>Adds one file to the archive, or reports why it was not added.</summary>
+    private async Task<(BackupFileEntry? Entry, FileOutcome Outcome)> AddFileAsync(TarGzWriter tar, string file, string relative, IncrementalBaseline? baseline, CancellationToken ct)
     {
-        var all = await _metadataStore.ListAsync(ct);
-        return all
-            .Where(m => m.Source == sourceRoot && m.Status == BackupStatus.Verified)
-            .OrderByDescending(m => m.CreatedAtUtc)
-            .FirstOrDefault();
-    }
-
-    private async Task<(List<TarGzPacker.Entry> PackEntries, List<BackupFileEntry> FileEntries, List<string> Skipped, long OriginalSize)>
-        ReadChangedFilesAsync(string sourceRoot, BackupSourceConfig source, BackupMetadata? previous, string backupId, CancellationToken ct)
-    {
-        var discovered = LogFileDiscovery.DiscoverFiles(sourceRoot, source);
-
-        var packEntries = new List<TarGzPacker.Entry>();
-        var fileEntries = new List<BackupFileEntry>();
-        var skipped = new List<string>();
-        long originalSize = 0;
-
-        foreach (var file in discovered)
+        FileInfo info;
+        try
         {
-            var info = new FileInfo(file);
-            var relative = Path.GetRelativePath(sourceRoot, file);
+            info = new FileInfo(file);
+            if (!info.Exists) return (null, FileOutcome.Unreadable);
+            if (baseline is not null && IsUnchanged(baseline, relative, info.Length, info.LastWriteTimeUtc.Ticks)) return (null, FileOutcome.Unchanged);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (null, FileOutcome.Unreadable);
+        }
 
-            if (previous is not null && IsUnchangedSince(previous, relative, info))
-            {
-                continue;
-            }
+        var modifiedUtc = info.LastWriteTimeUtc;
+        using var hash = _hashEngine.CreateAccumulator();
 
+        if (info.Length <= InMemoryFileLimit)
+        {
             var bytes = await SafeFileReader.TryReadAsync(file, ct);
-            if (bytes is null)
-            {
-                skipped.Add(relative);
-                await _audit.RecordAsync(new AuditRecord
-                {
-                    Event = AuditEventType.BackupFailed,
-                    BackupId = backupId,
-                    Source = file,
-                    Result = "failure",
-                    Detail = "File locked, unreadable, or permission denied after retries.",
-                }, ct);
-                continue;
-            }
+            if (bytes is null) return (null, FileOutcome.Unreadable);
 
-            packEntries.Add(new TarGzPacker.Entry(relative, bytes, info.LastWriteTimeUtc));
-            fileEntries.Add(new BackupFileEntry
-            {
-                RelativePath = relative,
-                OriginalSize = info.Length,
-                LastModifiedUtc = info.LastWriteTimeUtc,
-                SourceHash = await _hashEngine.ComputeHashAsync(new MemoryStream(bytes), ct),
-            });
-            originalSize += info.Length;
+            hash.Append(bytes);
+            await tar.AddAsync(relative, new MemoryStream(bytes, writable: false), modifiedUtc, ct);
+            return (NewEntry(relative, bytes.Length, modifiedUtc, hash.Finish()), FileOutcome.Added);
         }
 
-        return (packEntries, fileEntries, skipped, originalSize);
+        await using var fs = await SafeFileReader.TryOpenAsync(file, ct);
+        if (fs is null) return (null, FileOutcome.Unreadable);
+
+        var length = fs.Length; // snapshot: a live log may keep growing while we read it
+        await tar.AddAsync(relative, new BoundedReadStream(fs, length, hash), modifiedUtc, ct);
+        return (NewEntry(relative, length, modifiedUtc, hash.Finish()), FileOutcome.Added);
     }
 
-    private static bool IsUnchangedSince(BackupMetadata previous, string relativePath, FileInfo info)
+    private static BackupFileEntry NewEntry(string relative, long size, DateTimeOffset modifiedUtc, string hash) => new()
     {
-        var prevEntry = previous.Files.FirstOrDefault(f => f.RelativePath == relativePath);
-        return prevEntry is not null
-            && prevEntry.OriginalSize == info.Length
-            && prevEntry.LastModifiedUtc == info.LastWriteTimeUtc;
-    }
+        RelativePath = relative,
+        OriginalSize = size,
+        LastModifiedUtc = modifiedUtc,
+        SourceHash = hash,
+    };
 
-    private async Task<EncryptionResult> WriteEncryptedArtifactAsync(Stream gzipStream, string tmpRelativePath, string keyId, CancellationToken ct)
+    private static bool IsUnchanged(IncrementalBaseline baseline, string relative, long size, long mtimeTicks)
+        => baseline.Files.TryGetValue(relative, out var fp) && fp.Size == size && fp.ModifiedUtcTicks == mtimeTicks;
+
+    private static async Task SwallowAsync(Task task)
     {
-        using var tmpOutput = new MemoryStream();
-        var encResult = await _encryptionEngine.EncryptAsync(gzipStream, tmpOutput, keyId, ct);
-        tmpOutput.Position = 0;
-        await _storage.WriteFileAsync(tmpRelativePath, tmpOutput, ct);
-        return encResult;
-    }
-
-    /// <summary>
-    /// Atomic-backup contract (Skill.md §28): hash the freshly-written temp artifact, then
-    /// re-read and re-hash it before the caller is allowed to rename it into place. A backup
-    /// is only ever marked Verified once this second read/hash actually matches the first.
-    /// </summary>
-    private async Task<(BackupStatus Status, string Hash, long EncryptedSize)> VerifyTempArtifactAsync(string tmpRelativePath, string backupId, CancellationToken ct)
-    {
-        string hash;
-        long encryptedSize;
-        await using (var readBack = await _storage.OpenReadAsync(tmpRelativePath, ct))
-        {
-            encryptedSize = readBack.Length;
-            hash = await _hashEngine.ComputeHashAsync(readBack, ct);
-        }
-        await _audit.RecordAsync(new AuditRecord { Event = AuditEventType.HashGenerated, BackupId = backupId, Result = "success" }, ct);
-
-        string verifyHash;
-        await using (var verifyStream = await _storage.OpenReadAsync(tmpRelativePath, ct))
-        {
-            verifyHash = await _hashEngine.ComputeHashAsync(verifyStream, ct);
-        }
-
-        var status = hash == verifyHash ? BackupStatus.Verified : BackupStatus.IntegrityFailed;
-
-        await _audit.RecordAsync(new AuditRecord
-        {
-            Event = status == BackupStatus.Verified ? AuditEventType.HashVerificationSuccess : AuditEventType.HashVerificationFailed,
-            BackupId = backupId,
-            Result = status == BackupStatus.Verified ? "success" : "failure",
-        }, ct);
-
-        return (status, verifyHash, encryptedSize);
+        try { await task; } catch { /* cleanup must not mask the original failure */ }
     }
 
     private static string GenerateBackupId()
     {
-        var now = DateTimeOffset.UtcNow;
-        var suffix = Random.Shared.Next(0, 999).ToString("D3");
-        return $"{now:yyyyMMdd-HHmmss}-{suffix}";
+        // 32 random bits (was Random.Shared 0..998): two backups started in the same second no longer collide.
+        var suffix = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        return $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{suffix}";
     }
 
     private static string GetPlatformName()

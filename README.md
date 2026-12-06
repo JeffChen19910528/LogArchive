@@ -394,3 +394,36 @@ The CLI returns meaningful exit codes so it integrates cleanly with scheduled jo
 - Restore defaults to a separate directory and never overwrites production logs.
 - For the full list of security requirements and what's not implemented yet, see the "Known gaps" section in [`CLAUDE.md`](./CLAUDE.md).
 
+
+### Hardening (security review + penetration test)
+
+| Area | Behaviour |
+|---|---|
+| Encryption format | `AES-256-GCM-CHUNKED`: 64 KiB authenticated chunks, per-file subkey via HKDF-SHA256, header bound into every chunk's AAD, final-chunk flag. Truncation, reordering, appended data, header edits and swapping artifacts between backups all fail authentication. Backups made by older versions (`AES-256-GCM`) still restore. |
+| Restore | Streams decrypt → gunzip → untar in constant memory. Path traversal / rooted / ADS names, symlink/hardlink/device entries and writes through symlinked directories are refused; output is capped at the size recorded in the backup (decompression-bomb guard); a failed restore removes the files it created. |
+| Storage | Every path is confined to the storage root, so a tampered index row cannot make `retention`/`delete`/`restore` touch files elsewhere. |
+| Keys | Linux/macOS key files are created `0600` in a `0700` directory (no chmod race); creation is atomic. A malformed `LOGBACKUP_KEY_*` is an error, never a silent fallback to a different key. Restore never mints a new key. |
+| Source scan | Symlinks/junctions in the log directory are skipped. |
+| Dependencies | `dotnet list package --vulnerable --include-transitive` is clean; CA security analyzers report nothing. |
+
+Known limits: audit logs are append-only by convention, not tamper-evident (no hash chain / external sink); Linux key files are not encrypted at rest (rely on file permissions); restoring an incremental backup yields only that run's changed files.
+
+### Stress testing
+
+```bash
+dotnet build tests/LogBackup.Stress -c Release
+dotnet tests/LogBackup.Stress/bin/Release/net8.0/LogBackup.Stress.dll <big|many|chain|meta|concurrent|retention> [size]
+```
+
+Each scenario runs in its own process and prints its peak working set. Reference results (this repo, Windows, 20-core):
+
+| Scenario | Before | After |
+|---|---|---|
+| 256 MB log, backup + restore | peak **2062 MB**, 0.72 s + 0.36 s | peak **44 MB**, 0.27 s + 0.13 s |
+| 2 GB log | would need ~16 GB RAM | peak **49 MB**, 1.7 s + 1.0 s |
+| 20 000 files, incremental (1 % changed) | 1.28 s, peak 439 MB | 0.33 s, peak 123 MB |
+| 12 incrementals, 10 files changed each | 10, 1990, 20, 1980 … files (bug) | 10, 10, 10 … |
+| 40 concurrent backups | 39 unique IDs (data loss) | 40 unique IDs |
+| List 150 backups × 2000 files | 0.76 s, grows with history | < 0.01 s |
+| Incremental vs 150-backup history | 0.56 s | 0.04 s |
+| Retention over 1000 backups | 1.96 s | 0.67 s |

@@ -6,6 +6,13 @@ namespace LogBackup.Core.Abstractions;
 /// </summary>
 public interface IKeyProvider
 {
-    /// <summary>Returns a 32-byte (256-bit) key for the given key id, creating one on first use if supported.</summary>
+    /// <summary>Returns a 32-byte (256-bit) key for the given key id, creating one on first use if supported. Used when BACKING UP.</summary>
     Task<byte[]> GetOrCreateKeyAsync(string keyId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns an EXISTING key and never creates one. Used when restoring: silently minting a
+    /// fresh key there would only produce a confusing "authentication failed" later.
+    /// Throws <see cref="Exceptions.KeyNotConfiguredException"/> when the key does not exist.
+    /// </summary>
+    Task<byte[]> GetExistingKeyAsync(string keyId, CancellationToken ct = default);
 }

@@ -52,10 +52,12 @@ public sealed class RetentionEngine
 
         var deleted = new List<string>();
         var skippedLocked = new List<string>();
+        var byId = all.ToDictionary(m => m.BackupId);
+        var locked = toDelete.Count > 0 ? await _metadataStore.GetLockedIdsAsync(ct) : new HashSet<string>();
 
         foreach (var backupId in toDelete)
         {
-            if (await _metadataStore.IsLockedAsync(backupId, ct))
+            if (locked.Contains(backupId))
             {
                 skippedLocked.Add(backupId);
                 continue;
@@ -67,11 +69,7 @@ public sealed class RetentionEngine
                 continue;
             }
 
-            var metadata = all.First(m => m.BackupId == backupId);
-            if (await _storage.ExistsAsync(metadata.ArtifactFileName, ct))
-            {
-                await _storage.DeleteAsync(metadata.ArtifactFileName, ct);
-            }
+            await DeleteArtifactFilesAsync(byId[backupId], ct);
 
             await _metadataStore.DeleteAsync(backupId, ct);
             deleted.Add(backupId);
@@ -90,6 +88,24 @@ public sealed class RetentionEngine
         return new RetentionReport { Deleted = deleted, Preserved = preserved, SkippedLocked = skippedLocked };
     }
 
+    /// <summary>Removes the artifact and its sidecar files (metadata.json, .sha256), which would otherwise be orphaned.</summary>
+    private async Task DeleteArtifactFilesAsync(BackupMetadata metadata, CancellationToken ct)
+    {
+        var artifact = metadata.ArtifactFileName;
+        var baseName = artifact.EndsWith(".tar.gz.enc", StringComparison.Ordinal) ? artifact[..^".tar.gz.enc".Length] : null;
+        var candidates = baseName is null
+            ? new[] { artifact }
+            : new[] { artifact, baseName + ".metadata.json", baseName + ".sha256" };
+
+        foreach (var path in candidates)
+        {
+            if (await _storage.ExistsAsync(path, ct))
+            {
+                await _storage.DeleteAsync(path, ct);
+            }
+        }
+    }
+
     public async Task DeleteAsync(string backupId, bool force, CancellationToken ct = default)
     {
         var metadata = await _metadataStore.GetAsync(backupId, ct) ?? throw new BackupNotFoundException(backupId);
@@ -99,10 +115,7 @@ public sealed class RetentionEngine
             throw new BackupLockedException(backupId);
         }
 
-        if (await _storage.ExistsAsync(metadata.ArtifactFileName, ct))
-        {
-            await _storage.DeleteAsync(metadata.ArtifactFileName, ct);
-        }
+        await DeleteArtifactFilesAsync(metadata, ct);
 
         await _metadataStore.DeleteAsync(backupId, ct);
 

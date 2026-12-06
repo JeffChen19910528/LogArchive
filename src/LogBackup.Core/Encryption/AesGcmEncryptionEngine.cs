@@ -1,16 +1,21 @@
 using System.Security.Cryptography;
 using LogBackup.Core.Abstractions;
+using LogBackup.Core.Exceptions;
 
 namespace LogBackup.Core.Encryption;
 
 /// <summary>
-/// Authenticated encryption using AES-256-GCM. Ciphertext layout on disk is
-/// [ciphertext bytes][16-byte auth tag]; the nonce is stored in backup metadata, never on the artifact itself.
-/// A fresh random 96-bit nonce is generated per backup.
+/// AES-256-GCM authenticated encryption. New backups use the chunked streaming format
+/// ("AES-256-GCM-CHUNKED", see <see cref="ChunkedFormat"/>): constant memory, per-chunk
+/// authentication, truncation/reordering detection. Backups written by earlier versions
+/// ("AES-256-GCM", single-shot, nonce in metadata) remain restorable.
 /// </summary>
 public sealed class AesGcmEncryptionEngine : IEncryptionEngine
 {
-    public string Algorithm => "AES-256-GCM";
+    public const string CurrentAlgorithm = "AES-256-GCM-CHUNKED";
+    public const string LegacyAlgorithm = "AES-256-GCM";
+
+    public string Algorithm => CurrentAlgorithm;
 
     private readonly IKeyProvider _keyProvider;
 
@@ -19,69 +24,78 @@ public sealed class AesGcmEncryptionEngine : IEncryptionEngine
         _keyProvider = keyProvider;
     }
 
-    public async Task<EncryptionResult> EncryptAsync(Stream plaintext, Stream ciphertextOutput, string keyId, CancellationToken ct = default)
+    public async Task<(Stream Sink, EncryptionResult Result)> CreateEncryptingStreamAsync(Stream ciphertextOutput, string keyId, CancellationToken ct = default)
     {
         var key = await _keyProvider.GetOrCreateKeyAsync(keyId, ct);
-        var nonce = RandomNumberGenerator.GetBytes(AesGcm.NonceByteSizes.MaxSize);
-
-        using var ms = new MemoryStream();
-        await plaintext.CopyToAsync(ms, ct);
-        var plaintextBytes = ms.ToArray();
-
-        var ciphertext = new byte[plaintextBytes.Length];
-        var tag = new byte[AesGcm.TagByteSizes.MaxSize];
-
-        using (var aesGcm = new AesGcm(key, AesGcm.TagByteSizes.MaxSize))
-        {
-            aesGcm.Encrypt(nonce, plaintextBytes, ciphertext, tag);
-        }
-        CryptographicOperations.ZeroMemory(key);
-
-        await ciphertextOutput.WriteAsync(ciphertext, ct);
-        await ciphertextOutput.WriteAsync(tag, ct);
-
-        return new EncryptionResult(Algorithm, keyId, Convert.ToBase64String(nonce));
-    }
-
-    public async Task DecryptAsync(Stream ciphertext, Stream plaintextOutput, string keyId, string nonceBase64, CancellationToken ct = default)
-    {
-        var key = await _keyProvider.GetOrCreateKeyAsync(keyId, ct);
-        var nonce = Convert.FromBase64String(nonceBase64);
-
-        using var ms = new MemoryStream();
-        await ciphertext.CopyToAsync(ms, ct);
-        var combined = ms.ToArray();
-
-        byte[] plaintextBytes;
         try
         {
-            plaintextBytes = DecryptCore(key, nonce, combined);
+            var salt = RandomNumberGenerator.GetBytes(ChunkedFormat.SaltSize);
+            var sink = new ChunkedEncryptStream(ciphertextOutput, key, salt);
+            return (sink, new EncryptionResult(Algorithm, keyId, Convert.ToBase64String(salt)));
         }
         finally
         {
             CryptographicOperations.ZeroMemory(key);
         }
-
-        await plaintextOutput.WriteAsync(plaintextBytes, ct);
     }
 
-    // Span<byte> locals cannot live across an await in C# 12, so the actual AesGcm call
-    // is isolated in a synchronous helper.
-    private static byte[] DecryptCore(byte[] key, byte[] nonce, byte[] combined)
+    public async Task<Stream> OpenDecryptingStreamAsync(Stream ciphertext, string keyId, string nonceBase64, string? algorithm = null, CancellationToken ct = default)
+    {
+        var key = await _keyProvider.GetExistingKeyAsync(keyId, ct);
+        try
+        {
+            switch (algorithm ?? CurrentAlgorithm)
+            {
+                case CurrentAlgorithm:
+                    return await ChunkedDecryptStream.OpenAsync(ciphertext, key, nonceBase64, ct);
+
+                case LegacyAlgorithm:
+                    // Legacy artifacts are one big GCM message: it cannot be authenticated without
+                    // holding it all, so this path is inherently in-memory.
+                    using (var ms = new MemoryStream())
+                    {
+                        await ciphertext.CopyToAsync(ms, ct);
+                        return new MemoryStream(DecryptLegacy(key, Convert.FromBase64String(nonceBase64), ms.ToArray()));
+                    }
+
+                default:
+                    throw new LogBackupException($"Unsupported encryption algorithm in backup metadata: '{algorithm}'.");
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    public async Task<EncryptionResult> EncryptAsync(Stream plaintext, Stream ciphertextOutput, string keyId, CancellationToken ct = default)
+    {
+        var (sink, result) = await CreateEncryptingStreamAsync(ciphertextOutput, keyId, ct);
+        await using (sink)
+        {
+            await plaintext.CopyToAsync(sink, 81920, ct);
+        }
+        return result;
+    }
+
+    public async Task DecryptAsync(Stream ciphertext, Stream plaintextOutput, string keyId, string nonceBase64, CancellationToken ct = default)
+    {
+        await using var plain = await OpenDecryptingStreamAsync(ciphertext, keyId, nonceBase64, null, ct);
+        await plain.CopyToAsync(plaintextOutput, 81920, ct);
+    }
+
+    private static byte[] DecryptLegacy(byte[] key, byte[] nonce, byte[] combined)
     {
         var tagSize = AesGcm.TagByteSizes.MaxSize;
         if (combined.Length < tagSize)
         {
-            throw new CryptographicException("Ciphertext is too short to contain an authentication tag.");
+            throw new AuthenticationTagMismatchException();
         }
 
         var cipherLen = combined.Length - tagSize;
-        var cipherOnly = combined.AsSpan(0, cipherLen);
-        var tag = combined.AsSpan(cipherLen, tagSize);
-        var plaintextBytes = new byte[cipherLen];
-
+        var plaintext = new byte[cipherLen];
         using var aesGcm = new AesGcm(key, tagSize);
-        aesGcm.Decrypt(nonce, cipherOnly, tag, plaintextBytes);
-        return plaintextBytes;
+        aesGcm.Decrypt(nonce, combined.AsSpan(0, cipherLen), combined.AsSpan(cipherLen, tagSize), plaintext);
+        return plaintext;
     }
 }

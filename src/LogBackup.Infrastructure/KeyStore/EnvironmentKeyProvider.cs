@@ -7,20 +7,25 @@ namespace LogBackup.Infrastructure.KeyStore;
 /// Development key provider: reads a base64-encoded 256-bit key from an environment variable
 /// named LOGBACKUP_KEY_&lt;KEY_ID&gt; (key id upper-cased, non-alphanumerics replaced with '_').
 /// Intended for local development only - see FileKeyProvider / OS secret stores for production.
+/// A variable that is set but malformed is a hard error (<see cref="KeyAccessException"/>);
+/// only an unset variable is reported as <see cref="KeyNotConfiguredException"/>, which lets the
+/// composite provider fall back without ever masking a typo'd key.
 /// </summary>
 public sealed class EnvironmentKeyProvider : IKeyProvider
 {
-    public Task<byte[]> GetOrCreateKeyAsync(string keyId, CancellationToken ct = default)
+    public Task<byte[]> GetOrCreateKeyAsync(string keyId, CancellationToken ct = default) => GetExistingKeyAsync(keyId, ct);
+
+    public Task<byte[]> GetExistingKeyAsync(string keyId, CancellationToken ct = default)
     {
         var varName = ToEnvVarName(keyId);
         var value = Environment.GetEnvironmentVariable(varName);
 
         if (string.IsNullOrEmpty(value))
         {
-            throw new KeyAccessException(
+            throw new KeyNotConfiguredException(
                 $"Encryption key for key_id '{keyId}' was not found. Set environment variable {varName} " +
                 "to a base64-encoded 256-bit key, e.g.: " +
-                "$env:{0}=[Convert]::ToBase64String((1..32|%{{Get-Random -Max 256}}))".Replace("{0}", varName));
+                $"$env:{varName}=[Convert]::ToBase64String((1..32|%{{Get-Random -Max 256}}))");
         }
 
         byte[] key;

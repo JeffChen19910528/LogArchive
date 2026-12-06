@@ -6,6 +6,7 @@
     <Project Path="src/LogBackup.Infrastructure/LogBackup.Infrastructure.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/LogBackup.Stress/LogBackup.Stress.csproj" />
     <Project Path="tests/LogBackup.Tests/LogBackup.Tests.csproj" />
   </Folder>
 </Solution>
